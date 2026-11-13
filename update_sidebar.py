@@ -17,7 +17,9 @@ args = ap.parse_args()
 
 def search_docs(docs_path):
     doc_ptn = os.path.join(docs_path, '*.md')
-    files_list = glob.glob(doc_ptn)
+    # glob order depends on the filesystem; sort it so every run sees the same order
+    # (the sidebar, hist.md and kg.json are all derived from this order)
+    files_list = sorted(glob.glob(doc_ptn))
 
     ignore_files = ['_sidebar.md', 'NAV.md', 'README.md', 'sidebar.md', 'hist.md']
     for igf in ignore_files:
@@ -163,7 +165,9 @@ seq_df = buildsortseq(rulespath)
 sort_df(fdf, 0, seq_df)
 
 
-datedf = fdf.sort_values('create_date', ascending=False)
+# many docs share a creation date and sort_values is not stable, so break ties with the
+# file name (newest issue number first) to keep the order identical between runs
+datedf = fdf.sort_values(['create_date', 'basename'], ascending=[False, False])
 labels = fdf.xpath.str.replace('/', ' :bookmark:')
 datedf['flink'] = ' [' + fdf.title + '](/' + fdf.basename + ')' + '&nbsp;'*2 + ' :bookmark:' + labels
 
@@ -224,7 +228,10 @@ def dump_kg_json(df, reponame, rname):
                                 link = {"source": snode, "target": tnode, "value": i, "visible": True, "expand": True}
                                 kg["links"].append(link)
 
-    with open(os.path.join(args.path,'kg.json'), 'w') as f:
-        json.dump(kg, f)
+    # indent + one value per line: a one-doc change shows up as a few lines in the diff
+    # instead of rewriting the whole single-line file
+    with open(os.path.join(args.path,'kg.json'), 'w', encoding='utf-8') as f:
+        json.dump(kg, f, ensure_ascii=False, indent=2)
+        f.write('\n')
 
 dump_kg_json(fdf, args.repo_name.split('/')[1], args.rname)
