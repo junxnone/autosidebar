@@ -6,6 +6,7 @@ import fileinput
 import pytz
 import datetime
 import json
+import re
 
 ap = argparse.ArgumentParser()
 ap.add_argument('-p', '--path', default='none')
@@ -55,6 +56,18 @@ def get_create_date(filepath):
 
     return date
 
+def get_update_date(filepath, create_date):
+    # fall back to the creation date for docs without an 'Updated @' row
+    date = create_date
+    for line in fileinput.input(files=filepath):
+        m = re.match(r'Updated @\s*\|\s*`([^`]+)`', line)
+        if m:
+            date = m.group(1).split('T')[0]
+            break
+    fileinput.close()
+
+    return date
+
 
 
 def build_df(files_list):
@@ -74,6 +87,7 @@ def build_df(files_list):
     files_df['lastname'] = sname['lastname']
     files_df['title'] = files_df.apply(lambda x: get_title(x['filepath'], x['lastname']), axis = 1)
     files_df['create_date'] = files_df.apply(lambda x: get_create_date(x['filepath']), axis = 1)
+    files_df['update_date'] = files_df.apply(lambda x: get_update_date(x['filepath'], x['create_date']), axis = 1)
     cls_df = files_df.filename.str.replace("^[0-9][0-9][0-9][0-9]_", '', regex=True).str.replace('.', '_', regex=False).str.split("_", expand=True, regex=False)
     files_df = files_df.join(cls_df)
     files_df.fillna(value="None", inplace=True)
@@ -165,19 +179,34 @@ seq_df = buildsortseq(rulespath)
 sort_df(fdf, 0, seq_df)
 
 
-# many docs share a creation date and sort_values is not stable, so break ties with the
+# many docs share a date and sort_values is not stable, so break ties with the
 # file name (newest issue number first) to keep the order identical between runs
-datedf = fdf.sort_values(['create_date', 'basename'], ascending=[False, False])
 labels = fdf.xpath.str.replace('/', ' :bookmark:')
-datedf['flink'] = ' [' + fdf.title + '](/' + fdf.basename + ')' + '&nbsp;'*2 + ' :bookmark:' + labels
+fdf['flink'] = ' [' + fdf.title + '](/' + fdf.basename + ')' + '&nbsp;'*2 + ' :bookmark:' + labels
 
-date_linkl = datedf.flink.tolist()
-date_datel = datedf.create_date.tolist()
+def build_hist_items(date_col):
+    datedf = fdf.sort_values([date_col, 'basename'], ascending=[False, False])
+    return [f'- {idate}' + '&nbsp;'*2 + ilink
+            for idate, ilink in zip(datedf[date_col], datedf.flink)
+            if idate != 'nodate']
 
-hist_list = ['# Wiki History\n']
-for ilink, idate in zip(date_linkl, date_datel):
-    if idate != 'nodate':
-        hist_list.append(f'- {idate}' + '&nbsp;'*2 +  ilink)
+def has_tabs_plugin(docs_path):
+    index_path = os.path.join(docs_path, 'index.html')
+    if not os.path.exists(index_path):
+        return False
+    with open(index_path, 'r', encoding='utf-8', errors='ignore') as fn:
+        return 'docsify-tabs' in fn.read()
+
+if has_tabs_plugin(args.path):
+    # two docsify-tabs: newest created first / newest updated first
+    hist_list = ['# Wiki History\n', '<!-- tabs:start -->\n', '#### **Created**\n']
+    hist_list += build_hist_items('create_date')
+    hist_list += ['', '#### **Updated**\n']
+    hist_list += build_hist_items('update_date')
+    hist_list += ['', '<!-- tabs:end -->']
+else:
+    # wikis without the plugin keep the single list, newest created first
+    hist_list = ['# Wiki History\n'] + build_hist_items('create_date')
 
 def write_list2txt(wlist, file_path):
     with open(file_path, 'w') as fn:
