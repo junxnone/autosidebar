@@ -47,26 +47,36 @@ def build_subname(a,b):
         return b
 
 def get_create_date(filepath):
+    # keep the full UTC timestamp (e.g. 2023-11-14T07:13:45Z) so the history
+    # can be ordered down to the second; 'nodate' when the row is missing
     date = 'nodate'
     for line in fileinput.input(files=filepath):
         if line.startswith('Created @'):
-            date = line.replace('Created @ | `', '').split('T')[0]
+            date = line.replace('Created @ | `', '').strip().rstrip('`')
             break
     fileinput.close()
 
     return date
 
 def get_update_date(filepath, create_date):
-    # fall back to the creation date for docs without an 'Updated @' row
+    # fall back to the creation time for docs without an 'Updated @' row
     date = create_date
     for line in fileinput.input(files=filepath):
         m = re.match(r'Updated @\s*\|\s*`([^`]+)`', line)
         if m:
-            date = m.group(1).split('T')[0]
+            date = m.group(1)
             break
     fileinput.close()
 
     return date
+
+def format_ts(ts):
+    # 'YYYY-MM-DDTHH:MM:SSZ' (UTC) -> 'YYYY-MM-DD HH:MM' in Asia/Shanghai
+    try:
+        utc = datetime.datetime.strptime(ts, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=pytz.utc)
+    except ValueError:
+        return ts.split('T')[0]
+    return utc.astimezone(pytz.timezone('Asia/Shanghai')).strftime('%Y-%m-%d %H:%M')
 
 
 
@@ -185,8 +195,10 @@ labels = fdf.xpath.str.replace('/', ' :bookmark:')
 fdf['flink'] = ' [' + fdf.title + '](/' + fdf.basename + ')' + '&nbsp;'*2 + ' :bookmark:' + labels
 
 def build_hist_items(date_col):
+    # the columns hold full UTC timestamps, which sort correctly as strings;
+    # docs sharing a timestamp are still ordered by file name
     datedf = fdf.sort_values([date_col, 'basename'], ascending=[False, False])
-    return [f'- {idate}' + '&nbsp;'*2 + ilink
+    return [f'- {format_ts(idate)}' + '&nbsp;'*2 + ilink
             for idate, ilink in zip(datedf[date_col], datedf.flink)
             if idate != 'nodate']
 
