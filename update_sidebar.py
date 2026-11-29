@@ -7,11 +7,17 @@ import pytz
 import datetime
 import json
 import re
+import io
+import sys
+import fnmatch
+import contextlib
 
 ap = argparse.ArgumentParser()
 ap.add_argument('-p', '--path', default='none')
 ap.add_argument('-r', '--repo_name', default='Root')
 ap.add_argument('-rn', '--rname', default='Root Name')
+ap.add_argument('-s', '--sidebar', default=None, help='rules file (default: <path>/sidebar.md)')
+ap.add_argument('--export-rules', action='store_true', help='print the current legacy tree as tree-mode rules and exit')
 
 args = ap.parse_args()
 
@@ -123,9 +129,8 @@ def build_rules(file_path):
             listpath.append('/'.join(patha[0:spc+1]))
     return listpath
 
-spath = os.path.join(args.path, 'sidebar.md')
+spath = args.sidebar or os.path.join(args.path, 'sidebar.md')
 
-rulespath = build_rules(spath)
 flist = search_docs(args.path)
 fdf = build_df(flist)
 
@@ -184,9 +189,211 @@ def sort_df(df, index, seq_df):
         if len(sub_df) > 0:
             sort_df(sub_df, index + 1, subseq_df)
  
-seq_df = buildsortseq(rulespath)
+# ---------------------------------------------------------------------------
+# tree mode: sidebar.md declares the whole tree (opt-in, see is_tree_mode)
+#
+#   - Group name              plain group node (no page)
+#   - @0329                   page by issue number; title from the doc's '# ' heading
+#   - @0380 Custom title      same, with a custom display title
+#   - @0277 +sub              also hang the filename-derived subtree (0277_X_Y_*) under it
+#   - @prefix Tools_OV        page Tools_OV (if any) + every Tools_OV_* doc as a subtree
+#   - @glob paper_*Flow       docs whose name (without NNNN_) matches, as flat siblings
+#   - @rest [Group title]     where docs nobody placed go (default: group '未归类' at the end)
+#   # comment                 whole line, or ' # ...' at line end
+#
+# Indent = 2 spaces per level. An explicit '@NNNN' always wins over glob/prefix/+sub;
+# otherwise the first placement wins. Docs nobody placed are auto-attached under the
+# placed page that is their longest filename-prefix ancestor, else go to @rest.
+# Problems go to stderr as GitHub '::warning::' lines; stdout stays the sidebar only.
+# ---------------------------------------------------------------------------
 
-sort_df(fdf, 0, seq_df)
+def warn(msg):
+    print('::warning::sidebar.md: ' + msg, file=sys.stderr)
+
+def is_tree_mode(file_path):
+    if not os.path.exists(file_path):
+        return False
+    with open(file_path, encoding='utf-8') as fn:
+        for line in fn:
+            s = line.strip()
+            if s.lower() == 'mode: tree' or re.match(r'^-\s+@', s):
+                return True
+    return False
+
+def parse_tree_rules(file_path):
+    root = {'text': None, 'children': []}
+    stack = [(-1, root)]
+    with open(file_path, encoding='utf-8') as fn:
+        for line in fn:
+            line = line.rstrip('\r\n')
+            if line.lstrip().startswith('#'):
+                continue
+            line = re.sub(r'\s+#(\s.*)?$', '', line)
+            m = re.match(r'^( *)- +(.+?)\s*$', line)
+            if not m:
+                continue
+            depth = len(m.group(1)) // 2
+            node = {'text': m.group(2), 'children': []}
+            while stack[-1][0] >= depth:
+                stack.pop()
+            stack[-1][1]['children'].append(node)
+            stack.append((depth, node))
+    return root
+
+def parse_directive(text):
+    toks = text.split()
+    if toks[0] == '@rest':
+        return 'rest', None, ' '.join(toks[1:]), False
+    if toks[0] in ('@glob', '@prefix'):
+        return toks[0][1:], (toks[1] if len(toks) > 1 else ''), ' '.join(toks[2:]), False
+    m = re.match(r'^@(\d{4})$', toks[0])
+    if m:
+        return 'page', m.group(1), ' '.join(t for t in toks[1:] if t != '+sub'), '+sub' in toks[1:]
+    return 'group', None, text, False
+
+def build_tree_sidebar(fdf, rules_root):
+    docs = {}
+    for _, r in fdf.iterrows():
+        base = r['basename']
+        docs[base[:4]] = {'num': base[:4], 'base': base, 'title': r['title'],
+                          'rest': re.sub(r'^\d{4}_', '', base)}
+    by_base = sorted(docs.values(), key=lambda d: d['base'])
+    claimed, placed = set(), {}
+
+    explicit = set()
+    def collect(rn):
+        for c in rn['children']:
+            kind, arg, _, _ = parse_directive(c['text'])
+            if kind == 'page':
+                explicit.add(arg)
+            collect(c)
+    collect(rules_root)
+
+    def mk(d, label=None):
+        if d['num'] in claimed and d['num'] in explicit:
+            warn('doc %s placed more than once' % d['num'])
+        claimed.add(d['num'])
+        node = {'text': '[%s](/%s)' % (label or d['title'], d['base']), 'children': []}
+        placed.setdefault(d['rest'], node)
+        return node
+
+    def free(d):
+        return d['num'] not in claimed and d['num'] not in explicit
+
+    def build_sub(rows, strip):
+        trie = {'kids': {}}
+        for d in sorted(rows, key=lambda x: x['base']):
+            cur = trie
+            for s in d['rest'].split('_')[strip:]:
+                cur = cur['kids'].setdefault(s, {'pages': [], 'kids': {}})
+            cur['pages'].append(d)
+        def render(t):
+            out = []
+            for key in sorted(t['kids']):
+                n = t['kids'][key]
+                kids = render(n)
+                if n['pages']:
+                    out += [mk(d) for d in n['pages']]
+                    out[-1]['children'] += kids
+                else:
+                    out.append({'text': key, 'children': kids})
+            return out
+        return render(trie)
+
+    markers = []
+
+    def resolve(rn):
+        kind, arg, label, sub = parse_directive(rn['text'])
+        if kind == 'group':
+            return [{'text': label, 'children': [n for c in rn['children'] for n in resolve(c)]}]
+        if kind == 'page':
+            d = docs.get(arg)
+            if d is None:
+                warn('unknown doc number %s' % arg)
+                return [n for c in rn['children'] for n in resolve(c)]
+            node = mk(d, label or None)
+            for c in rn['children']:
+                node['children'] += resolve(c)
+            if sub:
+                n = len(d['rest'].split('_'))
+                node['children'] += build_sub([x for x in by_base if x['rest'].startswith(d['rest'] + '_') and free(x)], n)
+            return [node]
+        if kind == 'glob':
+            nodes = [mk(d) for d in by_base if fnmatch.fnmatchcase(d['rest'], arg) and free(d)]
+            if not nodes:
+                warn('@glob %s matched no free docs' % arg)
+        elif kind == 'prefix':
+            pre = arg.rstrip('_*')
+            n = len(pre.split('_'))
+            head = next((d for d in by_base if d['rest'] == pre and free(d)), None)
+            subs = build_sub([d for d in by_base if d['rest'].startswith(pre + '_') and free(d)], n)
+            if head is not None:
+                node = mk(head)
+                node['children'] += subs
+                nodes = [node]
+            else:
+                nodes = subs
+            if not nodes:
+                warn('@prefix %s matched no free docs' % pre)
+        else:  # rest
+            marker = {'text': label or None, 'children': []}
+            markers.append(marker)
+            return [marker]
+        return [{'text': label, 'children': nodes}] if label else nodes
+
+    tree = [n for c in rules_root['children'] for n in resolve(c)]
+
+    # unplaced docs: attach under the placed page that is their longest filename-prefix ancestor
+    anchored, leftovers = {}, []
+    for d in by_base:
+        if d['num'] in claimed:
+            continue
+        segs = d['rest'].split('_')
+        for n in range(len(segs) - 1, 0, -1):
+            anchor = '_'.join(segs[:n])
+            if anchor in placed:
+                anchored.setdefault(anchor, []).append(d)
+                break
+        else:
+            leftovers.append(d)
+    for anchor, rows in anchored.items():
+        placed[anchor]['children'] += build_sub(rows, len(anchor.split('_')))
+
+    if leftovers:
+        warn('%d docs not placed by any rule: %s' % (len(leftovers), ', '.join(d['num'] for d in leftovers[:20])))
+        subs = build_sub(leftovers, 0)
+        if markers:
+            markers[0]['children'] += subs
+        else:
+            tree.append({'text': '未归类', 'children': subs})
+
+    def emit(nodes, depth):
+        for n in nodes:
+            if n['text'] is None:
+                emit(n['children'], depth)
+            else:
+                print('  ' * depth + '- ' + n['text'])
+                emit(n['children'], depth + 1)
+    emit(tree, 0)
+
+def export_rules(fdf, spath):
+    # current legacy tree -> tree-mode rules (round trip: same sidebar as the legacy path)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        sort_df(fdf, 0, buildsortseq(build_rules(spath)))
+    print('mode: tree\n')
+    for line in buf.getvalue().splitlines():
+        m = re.match(r'^(\s*)- \[.*\]\(/(\d{4})_[^)]*\)$', line)
+        print('%s- @%s' % (m.group(1), m.group(2)) if m else line)
+
+if args.export_rules:
+    export_rules(fdf, spath)
+    sys.exit(0)
+
+if is_tree_mode(spath):
+    build_tree_sidebar(fdf, parse_tree_rules(spath))
+else:
+    sort_df(fdf, 0, buildsortseq(build_rules(spath)))
 
 
 # many docs share a date and sort_values is not stable, so break ties with the
